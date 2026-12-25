@@ -2,6 +2,7 @@
     'use strict';
 
     var DORAMY_BASE = 'https://doramy.club';
+    var DORAMY_MIRROR = 'https://kumiho.one';
 
     function getRecentDate(monthsAgo) {
         var d = new Date();
@@ -13,157 +14,254 @@
     var currentYearStart = (new Date().getFullYear() - 1) + '-01-01';
 
     // =========================================================================
-    // 1. ПАРСЕР ТА МЕРЕЖЕВИЙ КЛІЄНТ DORAMY.CLUB (НАТИВНИЙ APK + ФОЛБЕК)
+    // 1. ФОРМУВАННЯ КАНОНІЧНИХ URL БЕЗ КІНЦЕВОГО СЛЕША (ЗА СПЕЦИФІКАЦІЄЮ САЙТУ)
+    // =========================================================================
+    function buildDcUrl(baseDomain, path, page) {
+        var clean = (path || '').replace(/^\/+|\/+$/g, '');
+        var url = baseDomain;
+        if (clean) url += '/' + clean;
+        if (page && page > 1) url += '/page/' + page;
+        // Тільки корінь головної сторінки має слеш, усі інші маршрути — без слеша в кінці
+        if (!clean && (!page || page <= 1)) url += '/';
+        return url;
+    }
+
+    // Перевірка, чи отримали ми реальну сторінку з картками (або валідну сторінку без 404)
+    function isValidDcHtml(str) {
+        if (typeof str !== 'string' || str.length < 800) return false;
+        if (str.indexOf('class="o404"') !== -1 || str.indexOf('nenaydeno') !== -1) return false;
+        return str.indexOf('post-list') !== -1 || str.indexOf('img-link') !== -1;
+    }
+
+    // =========================================================================
+    // 2. КАСКАД ЗАВАНТАЖЕННЯ (Прямий APK -> Дзеркало kumiho.one -> CORS Проксі)
     // =========================================================================
     var dcCache = {};
 
-    function fetchHtml(url, onSuccess, onError) {
-        if (dcCache[url] && (Date.now() - dcCache[url].time < 15 * 60 * 1000)) {
-            onSuccess(dcCache[url].html);
+    function fetchDcPage(path, page, onSuccess, onError, silent) {
+        var cacheKey = (path || 'home') + '_p' + (page || 1);
+        if (dcCache[cacheKey] && (Date.now() - dcCache[cacheKey].time < 15 * 60 * 1000)) {
+            onSuccess(dcCache[cacheKey].html);
             return;
         }
 
-        var net = new Lampa.Reguest();
-        net.timeout(12000);
+        var primaryUrl = buildDcUrl(DORAMY_BASE, path, page);
+        var mirrorUrl = buildDcUrl(DORAMY_MIRROR, path, page);
 
-        // Спроба 1: Прямий нативний запит через Android APK міст Lampa
-        net.native(url, function (html) {
-            if (typeof html === 'string' && html.indexOf('<html') !== -1) {
-                dcCache[url] = { time: Date.now(), html: html };
-                onSuccess(html);
-            } else {
-                fallbackProxy();
+        var attempts = [
+            // 1. Прямий нативний запит до doramy.club (Android APK)
+            function (next) {
+                var net = new Lampa.Reguest();
+                net.timeout(7000);
+                net.native(primaryUrl, function (res) {
+                    if (isValidDcHtml(res)) {
+                        dcCache[cacheKey] = { time: Date.now(), html: res };
+                        onSuccess(res);
+                    } else next();
+                }, function () { next(); }, false, { dataType: 'text' });
+            },
+            // 2. Прямий нативний запит до офіційного дзеркала kumiho.one (якщо DNS провайдера блокує doramy.club)
+            function (next) {
+                var net = new Lampa.Reguest();
+                net.timeout(7000);
+                net.native(mirrorUrl, function (res) {
+                    if (isValidDcHtml(res)) {
+                        dcCache[cacheKey] = { time: Date.now(), html: res };
+                        onSuccess(res);
+                    } else next();
+                }, function () { next(); }, false, { dataType: 'text' });
+            },
+            // 3. Проксі CodeTabs
+            function (next) {
+                var proxyUrl = 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(primaryUrl);
+                var net = new Lampa.Reguest();
+                net.timeout(12000);
+                net.native(proxyUrl, function (res) {
+                    if (isValidDcHtml(res)) {
+                        dcCache[cacheKey] = { time: Date.now(), html: res };
+                        onSuccess(res);
+                    } else next();
+                }, function () { next(); }, false, { dataType: 'text' });
+            },
+            // 4. Проксі AllOrigins (JSON обгортка)
+            function (next) {
+                var proxyUrl = 'https://api.allorigins.win/get?url=' + encodeURIComponent(primaryUrl);
+                var net = new Lampa.Reguest();
+                net.timeout(12000);
+                net.native(proxyUrl, function (res) {
+                    var html = (res && res.contents) ? res.contents : (typeof res === 'string' ? res : '');
+                    if (isValidDcHtml(html)) {
+                        dcCache[cacheKey] = { time: Date.now(), html: html };
+                        onSuccess(html);
+                    } else next();
+                }, function () { next(); }, false, { dataType: 'json' });
             }
-        }, function () {
-            fallbackProxy();
-        }, false, {
-            dataType: 'text',
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Android TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                'Accept-Language': 'uk-UA,uk;q=0.9,ru;q=0.8,en;q=0.7'
-            }
-        });
+        ];
 
-        // Спроба 2 (Резервна): Якщо відкрито не в APK, а в браузері з CORS
-        function fallbackProxy() {
-            var proxyUrl = 'https://api.allorigins.win/raw?url=' + encodeURIComponent(url);
-            var proxyNet = new Lampa.Reguest();
-            proxyNet.timeout(15000);
-            proxyNet.native(proxyUrl, function (html) {
-                if (typeof html === 'string' && html.length > 500) {
-                    dcCache[url] = { time: Date.now(), html: html };
-                    onSuccess(html);
-                } else {
-                    onError();
+        function run(idx) {
+            if (idx >= attempts.length) {
+                if (!silent) {
+                    Lampa.Noty.show('Doramy.club недоступний (перевірте підключення): /' + (path || ''));
                 }
-            }, function () {
                 onError();
-            }, false, { dataType: 'text' });
+                return;
+            }
+            attempts[idx](function () { run(idx + 1); });
         }
+
+        run(0);
     }
 
-    // Універсальний парсер HTML-сторінки doramy.club
+    // =========================================================================
+    // 3. ТОЧНИЙ ПАРСЕР ЗА РЕАЛЬНОЮ СТРУКТУРОЮ <section class="post-list">
+    // =========================================================================
     function parseDoramyHtml(html) {
         var items = [];
-        var seenLinks = {};
+        var seen = {};
 
         try {
             var parser = new DOMParser();
             var doc = parser.parseFromString(html, 'text/html');
 
-            // Основні контейнери карток на doramy.club (WordPress кастомна тема)
-            var nodes = doc.querySelectorAll('.post-home, .post-list > div, article.post, .short-story');
+            // Точний кореневий селектор картки
+            var sections = doc.querySelectorAll('section.post-list');
 
-            for (var i = 0; i < nodes.length; i++) {
-                var el = nodes[i];
+            for (var i = 0; i < sections.length; i++) {
+                var card = sections[i];
 
-                // Посилання та заголовок
-                var linkEl = el.querySelector('a[href*="doramy.club/"], a');
+                var linkEl = card.querySelector('.img-link > a') || card.querySelector('.img-link a');
                 if (!linkEl) continue;
 
                 var href = linkEl.getAttribute('href') || '';
-                if (!href || href.indexOf('#') === 0 || seenLinks[href]) continue;
-                // Пропускаємо посилання на категорії/теги/сторінки пагінації
-                if (/\/(page|category|genre|strana|god|top|regs)\b/i.test(href)) continue;
+                if (!href || seen[href]) continue;
 
-                var titleEl = el.querySelector('span, h2, h3, .title, .post-home-title') || linkEl;
-                var rawTitle = (titleEl.textContent || linkEl.getAttribute('title') || '').trim();
+                var spanEl = linkEl.querySelector('span');
+                var title = spanEl ? spanEl.textContent.trim() : linkEl.textContent.trim();
+                if (!title) continue;
 
-                // Постер (враховуємо lazy-loading атрибути)
-                var imgEl = el.querySelector('img');
-                if (!imgEl) continue;
-                var poster = imgEl.getAttribute('data-src') ||
-                             imgEl.getAttribute('data-lazy-src') ||
-                             imgEl.getAttribute('src') || '';
+                var imgEl = linkEl.querySelector('img');
+                var poster = imgEl ? (imgEl.getAttribute('src') || '') : '';
+                if (poster && poster.indexOf('/') === 0) poster = DORAMY_BASE + poster;
 
-                if (poster && poster.indexOf('//') === 0) poster = 'https:' + poster;
-                else if (poster && poster.indexOf('/') === 0) poster = DORAMY_BASE + poster;
-
-                if (!rawTitle && imgEl.getAttribute('alt')) {
-                    rawTitle = imgEl.getAttribute('alt').trim();
-                }
-                if (!rawTitle) continue;
-
-                // Очищення назви від зайвих суфіксів ("дивитися онлайн", номерів серій у дужках тощо)
-                var cleanTitle = rawTitle.replace(/\s*\(\d+\s*(сер[іи][яї]|сезон).*\)/gi, '').trim();
-
-                // Пошук оригінальної/англійської назви (часто в <em>, <i> або другому рядку таблиці/блоку)
-                var origEl = el.querySelector('em, i, .orig-title, .en-title, u');
-                var origTitle = origEl ? origEl.textContent.trim() : '';
-                if (origTitle && (origTitle.length < 2 || origTitle === cleanTitle)) {
-                    origTitle = '';
+                // Оригінальна назва (:scope > em, у старих WebView надійніше перебрати прямих дітей)
+                var origTitle = '';
+                for (var c = 0; c < card.children.length; c++) {
+                    if (card.children[c].tagName === 'EM') {
+                        origTitle = card.children[c].textContent.trim();
+                        break;
+                    }
                 }
 
-                var fullText = (el.textContent || '').replace(/\s+/g, ' ');
-
-                // Пошук року виходу (1990–2029)
-                var yearMatch = fullText.match(/\b(199\d|20[0-2]\d)\b/);
-                var year = yearMatch ? yearMatch[1] : '';
-
-                // Пошук рейтингу на картці (напр. 8.7 або 9,2 з блоку рейтингу)
-                var rating = '';
-                var rateEl = el.querySelector('[class*="rat"], [class*="imdb"], [class*="kp"], .post-rates, .stars');
-                if (rateEl) {
-                    var rm = rateEl.textContent.match(/\b([1-9](?:[.,]\d{1,2})?|10(?:[.,]0)?)\b/);
-                    if (rm) rating = rm[1].replace(',', '.');
+                // Країна, рік та жанри з першої таблиці (не .table-hom)
+                var country = '';
+                var year = '';
+                var genresText = '';
+                var metaTable = null;
+                for (var t = 0; t < card.children.length; t++) {
+                    if (card.children[t].tagName === 'TABLE' && !card.children[t].classList.contains('table-hom')) {
+                        metaTable = card.children[t];
+                        break;
+                    }
                 }
-                if (!rating) {
-                    var textRateMatch = fullText.match(/(?:Рейтинг|IMDb|Оцінка|Оценка)\s*[:\-]?\s*(\d[.,]\d{1,2})/i);
-                    if (textRateMatch) rating = textRateMatch[1].replace(',', '.');
+                if (metaTable) {
+                    var uTags = metaTable.querySelectorAll('tr td u');
+                    if (uTags.length >= 1) {
+                        var line1 = uTags[0].textContent.trim(); // Напр. "Китай, 2026"
+                        var ym = line1.match(/\b(19\d\d|20\d\d)\b/);
+                        if (ym) year = ym[1];
+                        country = line1.replace(/,?\s*(19\d\d|20\d\d)/, '').trim();
+                    }
+                    if (uTags.length >= 2) {
+                        genresText = uTags[1].textContent.trim();
+                    }
                 }
 
-                // Статус серій (якщо вказано на картці, напр. "12 серія" або "Фінал")
-                var epEl = el.querySelector('.seria, .series, .status, .ep, .label');
-                var epInfo = epEl ? epEl.textContent.trim() : '';
+                // Таблиця серій та перекладу (.table-hom)
+                var totalEps = '';
+                var dubEp = '';
+                var subEp = '';
+                var homRows = card.querySelectorAll('.table-hom tr');
+                for (var r = 0; r < homRows.length; r++) {
+                    var labelEl = homRows[r].querySelector('.i1');
+                    if (!labelEl) continue;
+                    var labelTxt = labelEl.textContent.trim();
+                    var rowFull = homRows[r].textContent.replace(labelEl.textContent, '').trim();
+                    var bNumEl = homRows[r].querySelector('.s2 b');
+                    var epNum = bNumEl ? bNumEl.textContent.trim() : '';
 
-                seenLinks[href] = true;
+                    if (labelTxt.indexOf('Сериал') !== -1) {
+                        var tm = rowFull.match(/\d+/);
+                        totalEps = tm ? tm[0] : rowFull;
+                    } else if (labelTxt.indexOf('Озвучка') !== -1) {
+                        dubEp = epNum || rowFull;
+                    } else if (labelTxt.indexOf('Субтитры') !== -1) {
+                        subEp = epNum || rowFull;
+                    }
+                }
+
+                // Статус онгоїнгу (.status -> "Выходит") та позначка вебдорами (.mini-web)
+                var statusEl = card.querySelector('.status');
+                var isOngoing = statusEl && statusEl.textContent.trim().length > 0;
+                var webEl = card.querySelector('.mini-web');
+                var isWeb = webEl && webEl.textContent.trim().length > 0;
+
+                // Рейтинг у топах (.average -> "9.77")
+                var avgEl = card.querySelector('.average');
+                var ratingStr = avgEl ? avgEl.textContent.trim().replace(',', '.') : '';
+                var ratingVal = ratingStr ? parseFloat(ratingStr) : 0;
+
+                // Формуємо компактний інформативний бейдж на постер
+                var badgeParts = [];
+                if (dubEp) {
+                    badgeParts.push('Озв: ' + dubEp + (totalEps ? '/' + totalEps : ''));
+                } else if (subEp) {
+                    badgeParts.push('Суб: ' + subEp + (totalEps ? '/' + totalEps : ''));
+                } else if (totalEps) {
+                    badgeParts.push(totalEps + ' сер.');
+                }
+                if (isOngoing && !dubEp && !subEp) {
+                    badgeParts.push('Онгоїнг');
+                } else if (isWeb && badgeParts.length === 0) {
+                    badgeParts.push('Веб');
+                }
+                var badgeText = badgeParts.join(' • ');
+
+                // Перевіряємо, чи є наступна сторінка пагінації
+                var hasNextPage = !!doc.querySelector('a.next.page-numbers');
+
+                seen[href] = true;
 
                 items.push({
-                    id: 'dc_' + items.length + '_' + Date.now(),
-                    title: cleanTitle,
-                    name: cleanTitle,
-                    original_title: origTitle || cleanTitle,
-                    original_name: origTitle || cleanTitle,
+                    id: 'dc_' + href.replace(/[^a-z0-9]/gi, '').slice(-18),
+                    title: title,
+                    name: title,
+                    original_title: origTitle || title,
+                    original_name: origTitle || title,
                     img: poster,
                     poster_path: poster,
                     release_year: year,
                     first_air_date: year ? (year + '-01-01') : '',
-                    vote_average: rating ? parseFloat(rating) : 0,
-                    dc_rating: rating,
-                    dc_ep: epInfo,
+                    release_date: year ? (year + '-01-01') : '',
+                    vote_average: ratingVal,
+                    dc_rating: ratingStr,
+                    dc_badge: badgeText,
+                    dc_country: country,
+                    dc_genres: genresText,
+                    dc_ongoing: isOngoing,
                     dc_link: href,
+                    dc_has_next: hasNextPage,
                     is_doramy_club: true
                 });
             }
         } catch (e) {
-            console.error('Doramy.club parse error:', e);
+            console.error('Doramy.club DOM parse error:', e);
         }
 
         return items;
     }
 
     // =========================================================================
-    // 2. ПЕРЕХІД ІЗ КАРТКИ DORAMY.CLUB У ПОВНОЦІННУ КАРТКУ TMDB LAMPA
+    // 4. РОЗУМНИЙ ПЕРЕХІД У ПОВНУ КАРТКУ TMDB (ПО ОРИГІНАЛЬНІЙ НАЗВІ З <em> ТА РОКУ)
     // =========================================================================
     function openDoramyClubCard(card) {
         Lampa.Loading.start(function () {
@@ -171,10 +269,12 @@
         });
 
         var queries = [];
+        // Пріоритет 1: точна оригінальна назва з тегу <em> (напр. "Xin Liao Zhai")
         if (card.original_name && card.original_name !== card.title) {
-            // Якщо оригінальна назва містить кілька варіантів через "/", беремо перший
-            queries.push(card.original_name.split('/')[0].trim());
+            var cleanOrig = card.original_name.split('/')[0].trim();
+            if (cleanOrig) queries.push(cleanOrig);
         }
+        // Пріоритет 2: локалізована назва з тегу <span>
         queries.push(card.title.split('/')[0].trim());
 
         function openTmdbItem(tmdbCard) {
@@ -193,8 +293,7 @@
         function trySearch(index) {
             if (index >= queries.length) {
                 Lampa.Loading.stop();
-                // Якщо в TMDB автоматично не знайдено — відкриваємо глобальний пошук Lampa
-                Lampa.Noty.show('Точний збіг у TMDB не знайдено, відкриваємо пошук...');
+                Lampa.Noty.show('У TMDB не знайдено за оригінальною назвою, відкриваємо пошук...');
                 Lampa.Activity.push({
                     url: '',
                     title: 'Пошук: ' + card.title,
@@ -216,8 +315,8 @@
                     return;
                 }
 
-                // Пріоритет азіатським країнам та збігу за роком виходу
-                var filtered = list.filter(function (r) {
+                // Фільтруємо за роком виходу з таблиці doramy.club (±1 рік на випадок різниці релізів)
+                var yearMatched = list.filter(function (r) {
                     if (!card.release_year) return true;
                     var dateStr = r.first_air_date || r.release_date || '';
                     var rYear = parseInt(dateStr.substring(0, 4), 10);
@@ -225,35 +324,36 @@
                     return !rYear || Math.abs(rYear - cYear) <= 1;
                 });
 
-                var candidates = filtered.length > 0 ? filtered : list;
+                var candidates = yearMatched.length > 0 ? yearMatched : list;
 
                 if (candidates.length === 1) {
                     openTmdbItem(candidates[0]);
                 } else {
-                    // Перевіряємо, чи перший результат майже точно збігається за назвою та роком
                     var first = candidates[0];
+                    var firstOrig = (first.original_name || first.original_title || '').toLowerCase();
+                    var firstLoc = (first.name || first.title || '').toLowerCase();
+                    var targetOrig = (card.original_name || '').toLowerCase();
+                    var targetLoc = (card.title || '').toLowerCase();
                     var firstYear = (first.first_air_date || first.release_date || '').substring(0, 4);
-                    var exactTitle = (first.name || first.title || '').toLowerCase() === card.title.toLowerCase() ||
-                                     (first.original_name || first.original_title || '').toLowerCase() === (card.original_name || '').toLowerCase();
 
-                    if (exactTitle && (!card.release_year || firstYear === card.release_year)) {
+                    if ((firstOrig === targetOrig || firstLoc === targetLoc) && (!card.release_year || firstYear === card.release_year)) {
                         openTmdbItem(first);
                     } else {
                         Lampa.Loading.stop();
-                        // Якщо є кілька схожих версій (наприклад, корейська і японська адаптація), даємо вибрати з пульта
-                        var selectItems = candidates.slice(0, 7).map(function (c) {
+                        var selectItems = candidates.slice(0, 8).map(function (c) {
                             var y = (c.first_air_date || c.release_date || '').substring(0, 4);
                             var typeLabel = c.media_type === 'movie' ? 'Фільм' : 'Серіал';
-                            var country = (c.origin_country && c.origin_country.length) ? ' [' + c.origin_country.join(',') + ']' : '';
+                            var countryCode = (c.origin_country && c.origin_country.length) ? ' [' + c.origin_country.join(',') + ']' : '';
+                            var origSub = c.original_name || c.original_title || '';
                             return {
                                 title: (c.name || c.title) + (y ? ' (' + y + ')' : ''),
-                                subtitle: typeLabel + country + (c.vote_average ? ' • ★ ' + c.vote_average.toFixed(1) : ''),
+                                subtitle: typeLabel + countryCode + (origSub ? ' • ' + origSub : '') + (c.vote_average ? ' • ★ ' + c.vote_average.toFixed(1) : ''),
                                 tmdb_card: c
                             };
                         });
 
                         Lampa.Select.show({
-                            title: 'Оберіть відповідність у TMDB',
+                            title: card.title + (card.dc_rating ? ' (Doramy.club ★ ' + card.dc_rating + ')' : ''),
                             items: selectItems,
                             onSelect: function (selected) {
                                 openTmdbItem(selected.tmdb_card);
@@ -269,141 +369,191 @@
         trySearch(0);
     }
 
-    // Прив'язка кастомної картки doramy.club (постер + перехоплення кліку)
-    function attachDoramyCardBehavior(items) {
-        items.forEach(function (item) {
-            item.params = {
-                onEnter: function () {
-                    openDoramyClubCard(item);
-                }
-            };
-        });
-    }
+    // Візуальне оформлення картки Doramy.club (прямий JPEG постер 340x470 + бейдж озвучки + оцінка .average)
+    function patchDoramyCardInstance(cardInstance, elem) {
+        if (!elem || !elem.is_doramy_club || !cardInstance) return;
 
-    // Будуємо URL пагінації doramy.club (напр. https://doramy.club/top/page/2/)
-    function buildDcPageUrl(basePath, page) {
-        var clean = basePath.replace(/\/+$/, '');
-        var full = clean.indexOf('http') === 0 ? clean : (DORAMY_BASE + (clean ? '/' + clean.replace(/^\/+/, '') : ''));
-        if (page && page > 1) {
-            return full + '/page/' + page + '/';
-        }
-        return full + '/';
+        cardInstance.onEnter = function () {
+            openDoramyClubCard(elem);
+        };
+
+        setTimeout(function () {
+            try {
+                var dom = cardInstance.render();
+                if (!dom || !dom.length) return;
+
+                var img = dom.find('img');
+                if (img.length && elem.img) {
+                    img.attr('src', elem.img);
+                    img[0].onload = function () {
+                        dom.find('.card__img').addClass('imageloaded');
+                    };
+                    dom.find('.card__img').addClass('imageloaded');
+                }
+
+                // Виводимо точний рейтинг .average (9.77) у штатний блок оцінки картки Lampa
+                if (elem.dc_rating) {
+                    var voteBox = dom.find('.card__vote');
+                    if (voteBox.length) {
+                        voteBox.text(elem.dc_rating).show();
+                    } else {
+                        dom.find('.card__view').append('<div class="card__vote">' + elem.dc_rating + '</div>');
+                    }
+                }
+
+                // Виводимо прогрес озвучки/субтитрів ("Озв: 24/40") поверх постера
+                if (elem.dc_badge) {
+                    var ageBox = dom.find('.card__age');
+                    if (ageBox.length) {
+                        ageBox.text(elem.dc_badge).css({ display: 'block', background: 'rgba(0,0,0,0.75)', color: '#fff' });
+                    }
+                }
+
+                // Рік і країна під назвою
+                if (elem.release_year || elem.dc_country) {
+                    var subInfo = [elem.release_year, elem.dc_country].filter(Boolean).join(' • ');
+                    dom.find('.card__age-year').text(subInfo);
+                }
+
+                dom.off('hover:enter').on('hover:enter', function () {
+                    openDoramyClubCard(elem);
+                });
+            } catch (e) {}
+        }, 25);
     }
 
     // =========================================================================
-    // 3. ОКРЕМИЙ КОМПОНЕНТ ПОВНОГО КАТАЛОГУ DORAMY.CLUB (КОЛИ НАТИСНУЛИ "ЩЕ")
+    // 5. ПОВНИЙ КАТАЛОГ DORAMY.CLUB ІЗ ПАГІНАЦІЄЮ (/page/2, /page/3 ... по 10 карток)
     // =========================================================================
     function DoramyClubFullCategory(object) {
         var comp = new Lampa.InteractionCategory(object);
         var currentPage = 1;
 
+        // Автоматичне підвантаження 2 сторінок за раз (20 карток), щоб екран ТВ був заповнений
+        function loadTwoPages(startPage, onDone, onFail, silent) {
+            fetchDcPage(object.dc_path || '', startPage, function (html1) {
+                var items1 = parseDoramyHtml(html1);
+                if (items1.length === 0) {
+                    onFail();
+                    return;
+                }
+                var hasMore1 = items1[0].dc_has_next;
+                if (!hasMore1) {
+                    onDone(items1, false);
+                    return;
+                }
+                // Довантажуємо наступну сторінку (бо на 1 сторінці doramy.club лише 10 карток)
+                fetchDcPage(object.dc_path || '', startPage + 1, function (html2) {
+                    var items2 = parseDoramyHtml(html2);
+                    var combined = items1.concat(items2);
+                    var hasMore2 = items2.length > 0 ? items2[0].dc_has_next : false;
+                    onDone(combined, hasMore2);
+                }, function () {
+                    onDone(items1, true);
+                }, true);
+            }, function () {
+                onFail();
+            }, silent);
+        }
+
         comp.create = function () {
             var _this = this;
             this.activity.loader(true);
-            var targetUrl = buildDcPageUrl(object.dc_path || '', 1);
+            currentPage = 1;
 
-            fetchHtml(targetUrl, function (html) {
-                var items = parseDoramyHtml(html);
-                attachDoramyCardBehavior(items);
+            loadTwoPages(1, function (items, hasNext) {
+                currentPage = 2; // Ми вже завантажили сторінки 1 та 2 (20 карток)
+                _this.activity.loader(false);
                 _this.build({
                     results: items,
                     page: 1,
-                    total_pages: items.length >= 10 ? 50 : 1
+                    total_pages: hasNext ? 100 : 1
                 });
             }, function () {
+                _this.activity.loader(false);
                 _this.empty();
-            });
+            }, false);
 
             return this.render();
         };
 
         comp.nextPageReuest = function (obj, resolve, reject) {
-            currentPage++;
-            var targetUrl = buildDcPageUrl(object.dc_path || '', currentPage);
-
-            fetchHtml(targetUrl, function (html) {
-                var items = parseDoramyHtml(html);
-                if (items.length > 0) {
-                    attachDoramyCardBehavior(items);
-                    resolve({
-                        results: items,
-                        page: currentPage,
-                        total_pages: items.length >= 10 ? currentPage + 5 : currentPage
-                    });
-                } else {
-                    reject();
-                }
+            var nextStart = currentPage + 1;
+            loadTwoPages(nextStart, function (items, hasNext) {
+                currentPage = nextStart + 1;
+                resolve({
+                    results: items,
+                    page: currentPage,
+                    total_pages: hasNext ? currentPage + 10 : currentPage
+                });
             }, function () {
                 reject();
-            });
+            }, true);
         };
 
+        var origCardRender = comp.cardRender;
         comp.cardRender = function (obj, elem, card) {
-            if (elem && elem.is_doramy_club) {
-                // Фіксуємо пряме URL-посилання на постер doramy.club замість TMDB image proxy
-                setTimeout(function () {
-                    var img = card.render().find('img');
-                    if (img.length && elem.img) {
-                        img.attr('src', elem.img);
-                        card.render().find('.card__img').addClass('imageloaded');
-                    }
-                    if (elem.dc_ep) {
-                        card.render().find('.card__age').text(elem.dc_ep).show();
-                    }
-                }, 10);
-
-                card.onEnter = function () {
-                    openDoramyClubCard(elem);
-                };
-            }
+            if (origCardRender) origCardRender.call(this, obj, elem, card);
+            patchDoramyCardInstance(card, elem);
         };
 
         return comp;
     }
 
     // =========================================================================
-    // 4. ПОЛИЦІ РОЗДІЛУ "ДОРАМИ" (DORAMY.CLUB НА ПОЧАТКУ + РОЗШИРЕНІ TMDB)
+    // 6. ПЕРЕВІРЕНІ ПОЛИЦІ: 3 ТОПИ + ОНОВЛЕННЯ DORAMY.CLUB + РОЗШИРЕНІ TMDB
     // =========================================================================
     var DORAMY_CATEGORIES = [
-        // --- ЖИВІ ПОЛИЦІ ПРЯМО З DORAMY.CLUB ---
+        // --- ПЕРЕВІРЕНІ РЕАЛЬНІ URL DORAMY.CLUB (ЗІ ЗВІТУ) ---
         {
-            title: '🌐 Doramy.club: Свіжі оновлення та серії',
-            dc_path: '',
+            title: '🔥 Doramy.club: Топ місяця (з рейтингом сайту)',
+            dc_path: 'top-months',
             is_dc: true
         },
         {
-            title: '🏆 Doramy.club: Топ-100 найкращих дорам',
+            title: '🏆 Doramy.club: Топ року (з рейтингом сайту)',
+            dc_path: 'top-year',
+            is_dc: true
+        },
+        {
+            title: '👑 Doramy.club: Загальний Топ за весь час',
             dc_path: 'top',
             is_dc: true
         },
         {
-            title: '🇰🇷 Doramy.club: Корейські дорами (Оновлення)',
-            dc_path: 'strana/yuzhnaya-koreya',
+            title: '🆕 Doramy.club: Свіжі серії та озвучка (Головна)',
+            dc_path: '',
             is_dc: true
         },
         {
-            title: '🇨🇳 Doramy.club: Китайські дорами (Оновлення)',
-            dc_path: 'strana/kitaj',
+            title: '✨ Doramy.club: Новинки сезону',
+            dc_path: '1-novinki',
             is_dc: true
         },
         {
-            title: '🇯🇵 Doramy.club: Японські дорами (Оновлення)',
-            dc_path: 'strana/yaponiya',
+            title: '🇰🇷 Doramy.club: Південна Корея',
+            dc_path: 'strana/2-yuzhnaya-koreya',
+            is_dc: true
+        },
+        {
+            title: '🇨🇳 Doramy.club: Китай',
+            dc_path: 'strana/2-kitaj',
+            is_dc: true
+        },
+        {
+            title: '🇯🇵 Doramy.club: Японія',
+            dc_path: 'strana/1-yaponiya',
             is_dc: true
         },
 
-        // --- БАГАТІ ПОЛИЦІ TMDB ---
+        // --- TMDB ПОЛИЦІ ---
         {
-            title: '🔥 Зараз в тренді (TMDB Азія)',
+            title: '📈 Зараз в тренді (TMDB Азія)',
             url: 'discover/tv?with_origin_country=KR|CN|JP|TW|TH&without_genres=16,10764,10767&sort_by=popularity.desc&vote_count.gte=15'
         },
         {
-            title: '📺 Зараз виходять (Онгоїнги)',
+            title: '📺 Онгоїнги у світовому ефірі (TMDB)',
             url: 'discover/tv?with_origin_country=KR|CN|JP|TW|TH&without_genres=16,10764,10767&air_date.gte=' + recentAirDate + '&first_air_date.gte=' + currentYearStart + '&sort_by=popularity.desc&vote_count.gte=5'
-        },
-        {
-            title: '⭐ Золотий фонд TMDB (Найвищий рейтинг)',
-            url: 'discover/tv?with_origin_country=KR|CN|JP|TW|TH&without_genres=16&sort_by=vote_average.desc&vote_count.gte=200'
         },
         {
             title: '🎬 K-Drama від Netflix',
@@ -414,24 +564,16 @@
             url: 'discover/tv?with_origin_country=KR&with_networks=866&without_genres=16&sort_by=popularity.desc&vote_count.gte=20'
         },
         {
-            title: '🇹🇭 Таїланд (Лакорни) та 🇹🇼 Тайвань',
-            url: 'discover/tv?with_origin_country=TH|TW&without_genres=16&sort_by=popularity.desc&vote_count.gte=5'
-        },
-        {
-            title: '💔 Романтика, драми та мелодрами',
+            title: '💔 Романтика, драми та мелодрами (TMDB)',
             url: 'discover/tv?with_origin_country=KR|CN|JP|TW|TH&with_genres=18&without_genres=16,10764&sort_by=popularity.desc&vote_count.gte=30'
         },
         {
-            title: '🕵️ Трилери, детективи та кримінал',
+            title: '🕵️ Трилери, детективи та кримінал (TMDB)',
             url: 'discover/tv?with_origin_country=KR|CN|JP&with_genres=80|9648&without_genres=16&sort_by=popularity.desc&vote_count.gte=25'
         },
         {
-            title: '🐉 Фентезі, містика та переміщення в часі',
+            title: '🐉 Фентезі та містика (TMDB)',
             url: 'discover/tv?with_origin_country=KR|CN|JP&with_genres=10765&without_genres=16&sort_by=popularity.desc&vote_count.gte=20'
-        },
-        {
-            title: '😂 Легкі романтичні комедії',
-            url: 'discover/tv?with_origin_country=KR|CN|JP|TW|TH&with_genres=35&without_genres=16,10764&sort_by=popularity.desc&vote_count.gte=20'
         },
         {
             title: '🎤 Корейські та азіатські реаліті-шоу',
@@ -444,9 +586,6 @@
         }
     ];
 
-    // =========================================================================
-    // 5. ПОЛИЦІ РОЗДІЛУ "АНІМЕ"
-    // =========================================================================
     var ANIME_CATEGORIES = [
         {
             title: '🔥 Популярне Аніме зараз',
@@ -493,7 +632,7 @@
     ];
 
     // =========================================================================
-    // 6. КОНСТРУКТОР ФІЛЬТРІВ (TMDB + ШВИДКИЙ ПЕРЕХІД У КАТАЛОГИ DORAMY.CLUB)
+    // 7. ТОЧНЕ МЕНЮ ФІЛЬТРА DORAMY.CLUB (УСІ ПЕРЕВІРЕНІ МАРШРУТИ ЗІ ЗВІТУ)
     // =========================================================================
     function openCustomFilterDialog(defaultMode) {
         var isAnime = defaultMode === 'anime';
@@ -504,7 +643,7 @@
             { title: '🇰🇷 Південна Корея', val: 'KR' },
             { title: '🌏 Вся Азія', val: 'JP|CN|KR' }
         ] : [
-            { title: '🌐 Жанри напряму з Doramy.club...', is_dc_menu: true },
+            { title: '🌐 Каталоги та Топи Doramy.club...', is_dc_menu: true },
             { title: '🌏 TMDB: Вся Азія (KR, CN, JP, TH, TW)', val: 'KR|CN|JP|TH|TW' },
             { title: '🇰🇷 TMDB: Тільки Південна Корея', val: 'KR' },
             { title: '🇨🇳 TMDB: Тільки Китай', val: 'CN' },
@@ -513,31 +652,41 @@
             { title: '🇹🇼 TMDB: Тільки Тайвань', val: 'TW' }
         ];
 
-        // Якщо обрано прямі жанри з Doramy.club
-        function openDoramyClubGenres() {
-            var dcGenres = [
-                { title: '🏆 Топ-100 рейтингу Doramy.club', path: 'top' },
-                { title: '🆕 Всі останні оновлення', path: '' },
-                { title: '💕 Мелодрами / Романтика', path: 'genre/melodrama' },
-                { title: '😂 Комедії', path: 'genre/komediya' },
-                { title: '🐉 Фентезі', path: 'genre/fentezi' },
-                { title: '🏯 Історичні дорами', path: 'genre/istoricheskij' },
-                { title: '🕵️ Детективи', path: 'genre/detektiv' },
-                { title: '🔪 Трилери', path: 'genre/triller' },
-                { title: '🏫 Школа / Молодіжні', path: 'genre/shkola' },
-                { title: '⚔️ Бойовики', path: 'genre/boevik' },
-                { title: '🩺 Медицина', path: 'genre/medicina' }
+        function openDoramyClubMenu() {
+            // Усі шляхи точно відповідають звіту дослідження (без кінцевих слешів та з цифровими префіксами)
+            var dcRoutes = [
+                { title: '🔥 Топ місяця (з рейтингом)', path: 'top-months' },
+                { title: '🏆 Топ року (з рейтингом)', path: 'top-year' },
+                { title: '👑 Загальний Топ за весь час', path: 'top' },
+                { title: '🆕 Головна (Свіжі оновлення серій)', path: '' },
+                { title: '✨ Новинки', path: '1-novinki' },
+                { title: '📺 Усі серіали', path: 'serialy' },
+                { title: '🎞️ Повнометражні фільми', path: 'filmy' },
+                { title: '🌺 Лакорни', path: 'lakorny' },
+                { title: '🎙️ З озвучкою', path: 'perevod/russkaya-ozvuchka' },
+                { title: '💬 Із субтитрами', path: 'perevod/subtitry' },
+                { title: '🇰🇷 Країна: Південна Корея', path: 'strana/2-yuzhnaya-koreya' },
+                { title: '🇨🇳 Країна: Китай', path: 'strana/2-kitaj' },
+                { title: '🇯🇵 Країна: Японія', path: 'strana/1-yaponiya' },
+                { title: '🇹🇭 Країна: Таїланд', path: 'strana/tailand' },
+                { title: '🇹🇼 Країна: Тайвань', path: 'strana/1-tajvan' },
+                { title: '💕 Жанр: Мелодрама', path: 'genre/melodrama' },
+                { title: '🐉 Жанр: Фентезі', path: 'genre/fentezi' },
+                { title: '🏯 Жанр: Історичний', path: 'genre/1-istoricheskij' },
+                { title: '🕵️ Жанр: Детектив', path: 'genre/detektiv' },
+                { title: '😂 Жанр: Комедія', path: 'genre/komediya' },
+                { title: '🔪 Жанр: Трилер', path: 'genre/triller' }
             ];
 
             Lampa.Select.show({
                 title: 'Каталог Doramy.club',
-                items: dcGenres,
-                onSelect: function (g) {
+                items: dcRoutes,
+                onSelect: function (route) {
                     Lampa.Activity.push({
                         url: '',
-                        title: 'Doramy.club: ' + g.title,
+                        title: 'Doramy.club: ' + route.title,
                         component: 'doramy_club_full',
-                        dc_path: g.path,
+                        dc_path: route.path,
                         page: 1
                     });
                 }
@@ -588,7 +737,7 @@
             items: countries,
             onSelect: function (country) {
                 if (country.is_dc_menu) {
-                    openDoramyClubGenres();
+                    openDoramyClubMenu();
                     return;
                 }
                 Lampa.Select.show({
@@ -647,7 +796,7 @@
     }
 
     // =========================================================================
-    // 7. УНІВЕРСАЛЬНИЙ КОМПОНЕНТ ХАБУ (ПІДТРИМУЄ І DORAMY.CLUB, І TMDB)
+    // 8. УНІВЕРСАЛЬНИЙ КОМПОНЕНТ ХАБУ ПОЛИЦЬ
     // =========================================================================
     function createHubComponent(categoriesList) {
         return function (object) {
@@ -661,35 +810,60 @@
                 var completed = 0;
 
                 var finish = function () {
+                    _this.activity.loader(false);
                     var valid = results.filter(function (item) {
                         return item && item.results && item.results.length > 0;
                     });
-                    _this.build(valid);
+                    if (valid.length > 0) {
+                        _this.build(valid);
+                    } else {
+                        _this.empty();
+                    }
                 };
 
                 categoriesList.forEach(function (cat, index) {
                     if (cat.is_dc) {
-                        // Пряме завантаження HTML із doramy.club
-                        var targetUrl = buildDcPageUrl(cat.dc_path, 1);
-                        fetchHtml(targetUrl, function (html) {
-                            var parsed = parseDoramyHtml(html);
-                            if (parsed.length > 0) {
-                                attachDoramyCardBehavior(parsed);
-                                results[index] = {
-                                    title: cat.title,
-                                    results: parsed,
-                                    is_dc: true,
-                                    dc_path: cat.dc_path
-                                };
+                        // Підвантажуємо сторінки 1 і 2 (20 карток на полицю замість 10)
+                        fetchDcPage(cat.dc_path, 1, function (html1) {
+                            var parsed1 = parseDoramyHtml(html1);
+                            if (parsed1.length > 0 && parsed1[0].dc_has_next) {
+                                fetchDcPage(cat.dc_path, 2, function (html2) {
+                                    var parsed2 = parseDoramyHtml(html2);
+                                    results[index] = {
+                                        title: cat.title,
+                                        results: parsed1.concat(parsed2),
+                                        is_dc: true,
+                                        dc_path: cat.dc_path
+                                    };
+                                    completed++;
+                                    if (completed === categoriesList.length) finish();
+                                }, function () {
+                                    results[index] = {
+                                        title: cat.title,
+                                        results: parsed1,
+                                        is_dc: true,
+                                        dc_path: cat.dc_path
+                                    };
+                                    completed++;
+                                    if (completed === categoriesList.length) finish();
+                                }, true);
+                            } else {
+                                if (parsed1.length > 0) {
+                                    results[index] = {
+                                        title: cat.title,
+                                        results: parsed1,
+                                        is_dc: true,
+                                        dc_path: cat.dc_path
+                                    };
+                                }
+                                completed++;
+                                if (completed === categoriesList.length) finish();
                             }
-                            completed++;
-                            if (completed === categoriesList.length) finish();
                         }, function () {
                             completed++;
                             if (completed === categoriesList.length) finish();
-                        });
+                        }, true);
                     } else {
-                        // Стандартне завантаження полиці через TMDB
                         Lampa.Api.sources.tmdb.get(cat.url, {}, function (data) {
                             data.title = cat.title;
                             data.url = cat.url;
@@ -713,31 +887,12 @@
                 return this.render();
             };
 
-            // Перехоплення рендеру карток на полицях для підстановки прямих постерів та кліку doramy.club
             var origLine = comp.cardRender;
             comp.cardRender = function (obj, elem, card) {
                 if (origLine) origLine.call(this, obj, elem, card);
-
-                if (elem && elem.is_doramy_club) {
-                    setTimeout(function () {
-                        var dom = card.render();
-                        var img = dom.find('img');
-                        if (img.length && elem.img) {
-                            img.attr('src', elem.img);
-                            dom.find('.card__img').addClass('imageloaded');
-                        }
-                        if (elem.dc_ep) {
-                            dom.find('.card__age').text(elem.dc_ep).show();
-                        }
-                    }, 10);
-
-                    card.onEnter = function () {
-                        openDoramyClubCard(elem);
-                    };
-                }
+                patchDoramyCardInstance(card, elem);
             };
 
-            // Обробка кнопки "Ще" (окремо для doramy.club і окремо для TMDB)
             comp.onMore = function (data) {
                 if (data.is_dc) {
                     Lampa.Activity.push({
@@ -764,11 +919,11 @@
     }
 
     // =========================================================================
-    // 8. РЕЄСТРАЦІЯ ПЛАГІНА ТА КНОПОК У МЕНЮ LAMPA
+    // 9. РЕЄСТРАЦІЯ В МЕНЮ LAMPA
     // =========================================================================
     function startPlugin() {
-        if (window.asia_ultimate_dc_loaded) return;
-        window.asia_ultimate_dc_loaded = true;
+        if (window.asia_ultimate_v4_loaded) return;
+        window.asia_ultimate_v4_loaded = true;
 
         Lampa.Component.add('doramy_club_full', DoramyClubFullCategory);
         Lampa.Component.add('doramy_hub', createHubComponent(DORAMY_CATEGORIES));
