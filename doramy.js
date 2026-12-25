@@ -14,102 +14,220 @@
     var currentYearStart = (new Date().getFullYear() - 1) + '-01-01';
 
     // =========================================================================
-    // 1. ФОРМУВАННЯ КАНОНІЧНИХ URL БЕЗ КІНЦЕВОГО СЛЕША (ЗА СПЕЦИФІКАЦІЄЮ САЙТУ)
+    // 1. ФОРМУВАННЯ URL ТА ПЕРЕВІРКА ВАЛІДНОСТІ HTML
     // =========================================================================
     function buildDcUrl(baseDomain, path, page) {
         var clean = (path || '').replace(/^\/+|\/+$/g, '');
         var url = baseDomain;
         if (clean) url += '/' + clean;
         if (page && page > 1) url += '/page/' + page;
-        // Тільки корінь головної сторінки має слеш, усі інші маршрути — без слеша в кінці
         if (!clean && (!page || page <= 1)) url += '/';
         return url;
     }
 
-    // Перевірка, чи отримали ми реальну сторінку з картками (або валідну сторінку без 404)
     function isValidDcHtml(str) {
-        if (typeof str !== 'string' || str.length < 800) return false;
+        if (typeof str !== 'string' || str.length < 500) return false;
         if (str.indexOf('class="o404"') !== -1 || str.indexOf('nenaydeno') !== -1) return false;
         return str.indexOf('post-list') !== -1 || str.indexOf('img-link') !== -1;
     }
 
     // =========================================================================
-    // 2. КАСКАД ЗАВАНТАЖЕННЯ (Прямий APK -> Дзеркало kumiho.one -> CORS Проксі)
+    // 2. ЧЕРГА ЗАПИТІВ ТА БЕЗВІДМОВНИЙ ЗАВАНТАЖУВАЧ ТЕКСТУ (БЕЗ JSON.PARSE БАГІВ LAMPA)
     // =========================================================================
     var dcCache = {};
+    var activeRequests = 0;
+    var MAX_CONCURRENT = 2; // Не більше 2 одночасних запитів, щоб проксі не банили за 429
+    var requestQueue = [];
+    var workingTransportIdx = -1; // Запам'ятовуємо спосіб, який спрацював першим!
+
+    function processQueue() {
+        while (activeRequests < MAX_CONCURRENT && requestQueue.length > 0) {
+            var task = requestQueue.shift();
+            activeRequests++;
+            task(function () {
+                activeRequests--;
+                processQueue();
+            });
+        }
+    }
+
+    function enqueueTask(fn) {
+        requestQueue.push(fn);
+        processQueue();
+    }
+
+    // Чистий текстовий HTTP GET через fetch з таймаутом
+    function rawFetchText(url, timeoutMs, asJsonField, onOk, onFail) {
+        if (typeof window.fetch !== 'function') {
+            var xhr = new XMLHttpRequest();
+            xhr.open('GET', url, true);
+            xhr.timeout = timeoutMs;
+            xhr.onload = function () {
+                if (xhr.status >= 200 && xhr.status < 300) {
+                    var body = xhr.responseText || '';
+                    if (asJsonField) {
+                        try {
+                            var j = JSON.parse(body);
+                            onOk(j[asJsonField] || '');
+                        } catch (e) { onFail('JSON parse err'); }
+                    } else {
+                        onOk(body);
+                    }
+                } else {
+                    onFail('HTTP ' + xhr.status);
+                }
+            };
+            xhr.onerror = function () { onFail('XHR network err'); };
+            xhr.ontimeout = function () { onFail('XHR timeout'); };
+            xhr.send();
+            return;
+        }
+
+        var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        var timer = setTimeout(function () {
+            if (ctrl) ctrl.abort();
+        }, timeoutMs);
+
+        fetch(url, {
+            method: 'GET',
+            signal: ctrl ? ctrl.signal : undefined,
+            credentials: 'omit'
+        }).then(function (resp) {
+            clearTimeout(timer);
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            return asJsonField ? resp.json() : resp.text();
+        }).then(function (data) {
+            var text = asJsonField ? (data && data[asJsonField] ? data[asJsonField] : '') : data;
+            onOk(text);
+        }).catch(function (err) {
+            clearTimeout(timer);
+            onFail(err && err.message ? err.message : 'fetch failed');
+        });
+    }
+
+    // Спроба прямого запиту через нативний Android міст Lampa (AndroidJS) або Lampa.Reguest
+    function androidNativeGetText(url, timeoutMs, onOk, onFail) {
+        try {
+            // Прямий міст APK Lampa (якщо доступний у збірці APK)
+            if (window.AndroidJS && typeof window.AndroidJS.httpReq === 'function') {
+                var reqData = JSON.stringify({
+                    url: url,
+                    method: 'GET',
+                    timeout: timeoutMs,
+                    headers: {
+                        'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36'
+                    }
+                });
+                // Використовуємо стандартний Lampa.Reguest з dataType: 'html' ТА 'text'
+            }
+
+            var net = new Lampa.Reguest();
+            net.timeout(timeoutMs);
+            // Важливо: у багатьох версіях Lampa 4-й параметр має бути false, а 5-й { dataType: 'text' }
+            // Але якщо Lampa все одно парсить JSON, перехоплюємо і фолбечимо
+            net.native(url, function (res) {
+                if (typeof res === 'string') {
+                    onOk(res);
+                } else {
+                    onFail('native non-string');
+                }
+            }, function (a, b) {
+                onFail('native err ' + (a && a.status ? a.status : ''));
+            }, false, { dataType: 'text' });
+        } catch (e) {
+            onFail(e.message);
+        }
+    }
 
     function fetchDcPage(path, page, onSuccess, onError, silent) {
         var cacheKey = (path || 'home') + '_p' + (page || 1);
-        if (dcCache[cacheKey] && (Date.now() - dcCache[cacheKey].time < 15 * 60 * 1000)) {
+        if (dcCache[cacheKey] && (Date.now() - dcCache[cacheKey].time < 20 * 60 * 1000)) {
             onSuccess(dcCache[cacheKey].html);
             return;
         }
 
-        var primaryUrl = buildDcUrl(DORAMY_BASE, path, page);
-        var mirrorUrl = buildDcUrl(DORAMY_MIRROR, path, page);
-
-        var attempts = [
-            // 1. Прямий нативний запит до doramy.club (Android APK)
-            function (next) {
-                var net = new Lampa.Reguest();
-                net.timeout(7000);
-                net.native(primaryUrl, function (res) {
-                    if (isValidDcHtml(res)) {
-                        dcCache[cacheKey] = { time: Date.now(), html: res };
-                        onSuccess(res);
-                    } else next();
-                }, function () { next(); }, false, { dataType: 'text' });
-            },
-            // 2. Прямий нативний запит до офіційного дзеркала kumiho.one (якщо DNS провайдера блокує doramy.club)
-            function (next) {
-                var net = new Lampa.Reguest();
-                net.timeout(7000);
-                net.native(mirrorUrl, function (res) {
-                    if (isValidDcHtml(res)) {
-                        dcCache[cacheKey] = { time: Date.now(), html: res };
-                        onSuccess(res);
-                    } else next();
-                }, function () { next(); }, false, { dataType: 'text' });
-            },
-            // 3. Проксі CodeTabs
-            function (next) {
-                var proxyUrl = 'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(primaryUrl);
-                var net = new Lampa.Reguest();
-                net.timeout(12000);
-                net.native(proxyUrl, function (res) {
-                    if (isValidDcHtml(res)) {
-                        dcCache[cacheKey] = { time: Date.now(), html: res };
-                        onSuccess(res);
-                    } else next();
-                }, function () { next(); }, false, { dataType: 'text' });
-            },
-            // 4. Проксі AllOrigins (JSON обгортка)
-            function (next) {
-                var proxyUrl = 'https://api.allorigins.win/get?url=' + encodeURIComponent(primaryUrl);
-                var net = new Lampa.Reguest();
-                net.timeout(12000);
-                net.native(proxyUrl, function (res) {
-                    var html = (res && res.contents) ? res.contents : (typeof res === 'string' ? res : '');
-                    if (isValidDcHtml(html)) {
-                        dcCache[cacheKey] = { time: Date.now(), html: html };
-                        onSuccess(html);
-                    } else next();
-                }, function () { next(); }, false, { dataType: 'json' });
-            }
-        ];
-
-        function run(idx) {
-            if (idx >= attempts.length) {
-                if (!silent) {
-                    Lampa.Noty.show('Doramy.club недоступний (перевірте підключення): /' + (path || ''));
-                }
-                onError();
+        enqueueTask(function (doneQueue) {
+            // Повторна перевірка кешу після виходу з черги
+            if (dcCache[cacheKey] && (Date.now() - dcCache[cacheKey].time < 20 * 60 * 1000)) {
+                doneQueue();
+                onSuccess(dcCache[cacheKey].html);
                 return;
             }
-            attempts[idx](function () { run(idx + 1); });
-        }
 
-        run(0);
+            var primaryUrl = buildDcUrl(DORAMY_BASE, path, page);
+            var mirrorUrl = buildDcUrl(DORAMY_MIRROR, path, page);
+            var lastErrors = [];
+
+            // Каскад із 6 транспортів (нативні + різні незалежні CORS/ISP-проксі через чистий fetch)
+            var transports = [
+                // 0: Прямий Android Native -> doramy.club
+                function (cbOk, cbErr) {
+                    androidNativeGetText(primaryUrl, 5000, cbOk, cbErr);
+                },
+                // 1: Прямий Android Native -> kumiho.one (дзеркало)
+                function (cbOk, cbErr) {
+                    androidNativeGetText(mirrorUrl, 5000, cbOk, cbErr);
+                },
+                // 2: CorsProxy.io -> doramy.club
+                function (cbOk, cbErr) {
+                    rawFetchText('https://corsproxy.io/?url=' + encodeURIComponent(primaryUrl), 10000, null, cbOk, cbErr);
+                },
+                // 3: AllOrigins RAW (чистий текст без JSON-лімітів) -> doramy.club
+                function (cbOk, cbErr) {
+                    rawFetchText('https://api.allorigins.win/raw?url=' + encodeURIComponent(primaryUrl), 11000, null, cbOk, cbErr);
+                },
+                // 4: CodeTabs Proxy -> doramy.club
+                function (cbOk, cbErr) {
+                    rawFetchText('https://api.codetabs.com/v1/proxy/?quest=' + encodeURIComponent(primaryUrl), 11000, null, cbOk, cbErr);
+                },
+                // 5: AllOrigins RAW -> kumiho.one (дзеркало через проксі)
+                function (cbOk, cbErr) {
+                    rawFetchText('https://api.allorigins.win/raw?url=' + encodeURIComponent(mirrorUrl), 11000, null, cbOk, cbErr);
+                }
+            ];
+
+            // Якщо ми вже знайшли робочий транспорт раніше, ставимо його першим у списку, щоб не чекати таймаутів!
+            var order = [0, 1, 2, 3, 4, 5];
+            if (workingTransportIdx >= 0) {
+                order = [workingTransportIdx].concat(order.filter(function (x) { return x !== workingTransportIdx; }));
+            }
+
+            function tryStep(stepIdx) {
+                if (stepIdx >= order.length) {
+                    doneQueue();
+                    if (!silent) {
+                        Lampa.Noty.show('Doramy.club помилка: ' + lastErrors.slice(-2).join(' | '));
+                    }
+                    onError();
+                    return;
+                }
+
+                var tIdx = order[stepIdx];
+                transports[tIdx](function (html) {
+                    if (isValidDcHtml(html)) {
+                        workingTransportIdx = tIdx; // Запам'ятовуємо швидкий канал для всіх наступних сторінок
+                        dcCache[cacheKey] = { time: Date.now(), html: html };
+                        doneQueue();
+                        onSuccess(html);
+                    } else {
+                        lastErrors.push('T' + tIdx + ':invalid_html(' + (html ? html.length : 0) + ')');
+                        tryStep(stepIdx + 1);
+                    }
+                }, function (errMsg) {
+                    lastErrors.push('T' + tIdx + ':' + errMsg);
+                    tryStep(stepIdx + 1);
+                });
+            }
+
+            tryStep(0);
+        });
+    }
+
+    // Допоміжне проксування картинки постера, якщо провайдер блокує прямі зображення з doramy.club
+    function getSafePosterUrl(rawPosterUrl) {
+        if (!rawPosterUrl) return '';
+        // wsrv.nl — швидкий безкоштовний глобальний CDN-кеш картинок (обходить ISP-блокування домену картинок)
+        return 'https://wsrv.nl/?url=' + encodeURIComponent(rawPosterUrl.replace(/^https?:\/\//, '')) + '&w=340&output=jpg';
     }
 
     // =========================================================================
@@ -122,8 +240,6 @@
         try {
             var parser = new DOMParser();
             var doc = parser.parseFromString(html, 'text/html');
-
-            // Точний кореневий селектор картки
             var sections = doc.querySelectorAll('section.post-list');
 
             for (var i = 0; i < sections.length; i++) {
@@ -140,10 +256,11 @@
                 if (!title) continue;
 
                 var imgEl = linkEl.querySelector('img');
-                var poster = imgEl ? (imgEl.getAttribute('src') || '') : '';
-                if (poster && poster.indexOf('/') === 0) poster = DORAMY_BASE + poster;
+                var rawPoster = imgEl ? (imgEl.getAttribute('src') || '') : '';
+                if (rawPoster && rawPoster.indexOf('/') === 0) rawPoster = DORAMY_BASE + rawPoster;
+                var safePoster = getSafePosterUrl(rawPoster);
 
-                // Оригінальна назва (:scope > em, у старих WebView надійніше перебрати прямих дітей)
+                // Оригінальна назва (:scope > em)
                 var origTitle = '';
                 for (var c = 0; c < card.children.length; c++) {
                     if (card.children[c].tagName === 'EM') {
@@ -152,10 +269,9 @@
                     }
                 }
 
-                // Країна, рік та жанри з першої таблиці (не .table-hom)
+                // Країна та рік
                 var country = '';
                 var year = '';
-                var genresText = '';
                 var metaTable = null;
                 for (var t = 0; t < card.children.length; t++) {
                     if (card.children[t].tagName === 'TABLE' && !card.children[t].classList.contains('table-hom')) {
@@ -166,17 +282,14 @@
                 if (metaTable) {
                     var uTags = metaTable.querySelectorAll('tr td u');
                     if (uTags.length >= 1) {
-                        var line1 = uTags[0].textContent.trim(); // Напр. "Китай, 2026"
+                        var line1 = uTags[0].textContent.trim();
                         var ym = line1.match(/\b(19\d\d|20\d\d)\b/);
                         if (ym) year = ym[1];
                         country = line1.replace(/,?\s*(19\d\d|20\d\d)/, '').trim();
                     }
-                    if (uTags.length >= 2) {
-                        genresText = uTags[1].textContent.trim();
-                    }
                 }
 
-                // Таблиця серій та перекладу (.table-hom)
+                // Серії та озвучка (.table-hom)
                 var totalEps = '';
                 var dubEp = '';
                 var subEp = '';
@@ -199,18 +312,15 @@
                     }
                 }
 
-                // Статус онгоїнгу (.status -> "Выходит") та позначка вебдорами (.mini-web)
                 var statusEl = card.querySelector('.status');
                 var isOngoing = statusEl && statusEl.textContent.trim().length > 0;
                 var webEl = card.querySelector('.mini-web');
                 var isWeb = webEl && webEl.textContent.trim().length > 0;
 
-                // Рейтинг у топах (.average -> "9.77")
                 var avgEl = card.querySelector('.average');
                 var ratingStr = avgEl ? avgEl.textContent.trim().replace(',', '.') : '';
                 var ratingVal = ratingStr ? parseFloat(ratingStr) : 0;
 
-                // Формуємо компактний інформативний бейдж на постер
                 var badgeParts = [];
                 if (dubEp) {
                     badgeParts.push('Озв: ' + dubEp + (totalEps ? '/' + totalEps : ''));
@@ -224,9 +334,7 @@
                 } else if (isWeb && badgeParts.length === 0) {
                     badgeParts.push('Веб');
                 }
-                var badgeText = badgeParts.join(' • ');
 
-                // Перевіряємо, чи є наступна сторінка пагінації
                 var hasNextPage = !!doc.querySelector('a.next.page-numbers');
 
                 seen[href] = true;
@@ -237,31 +345,29 @@
                     name: title,
                     original_title: origTitle || title,
                     original_name: origTitle || title,
-                    img: poster,
-                    poster_path: poster,
+                    img: safePoster,
+                    raw_img: rawPoster,
+                    poster_path: safePoster,
                     release_year: year,
                     first_air_date: year ? (year + '-01-01') : '',
                     release_date: year ? (year + '-01-01') : '',
                     vote_average: ratingVal,
                     dc_rating: ratingStr,
-                    dc_badge: badgeText,
+                    dc_badge: badgeParts.join(' • '),
                     dc_country: country,
-                    dc_genres: genresText,
-                    dc_ongoing: isOngoing,
-                    dc_link: href,
                     dc_has_next: hasNextPage,
                     is_doramy_club: true
                 });
             }
         } catch (e) {
-            console.error('Doramy.club DOM parse error:', e);
+            console.error('Doramy.club parse error:', e);
         }
 
         return items;
     }
 
     // =========================================================================
-    // 4. РОЗУМНИЙ ПЕРЕХІД У ПОВНУ КАРТКУ TMDB (ПО ОРИГІНАЛЬНІЙ НАЗВІ З <em> ТА РОКУ)
+    // 4. МАТЧИНГ ІЗ TMDB ПРИ КЛІКУ НА КАРТКУ
     // =========================================================================
     function openDoramyClubCard(card) {
         Lampa.Loading.start(function () {
@@ -269,12 +375,10 @@
         });
 
         var queries = [];
-        // Пріоритет 1: точна оригінальна назва з тегу <em> (напр. "Xin Liao Zhai")
         if (card.original_name && card.original_name !== card.title) {
             var cleanOrig = card.original_name.split('/')[0].trim();
             if (cleanOrig) queries.push(cleanOrig);
         }
-        // Пріоритет 2: локалізована назва з тегу <span>
         queries.push(card.title.split('/')[0].trim());
 
         function openTmdbItem(tmdbCard) {
@@ -293,7 +397,7 @@
         function trySearch(index) {
             if (index >= queries.length) {
                 Lampa.Loading.stop();
-                Lampa.Noty.show('У TMDB не знайдено за оригінальною назвою, відкриваємо пошук...');
+                Lampa.Noty.show('У TMDB не знайдено, відкриваємо пошук Lampa...');
                 Lampa.Activity.push({
                     url: '',
                     title: 'Пошук: ' + card.title,
@@ -315,7 +419,6 @@
                     return;
                 }
 
-                // Фільтруємо за роком виходу з таблиці doramy.club (±1 рік на випадок різниці релізів)
                 var yearMatched = list.filter(function (r) {
                     if (!card.release_year) return true;
                     var dateStr = r.first_air_date || r.release_date || '';
@@ -369,7 +472,6 @@
         trySearch(0);
     }
 
-    // Візуальне оформлення картки Doramy.club (прямий JPEG постер 340x470 + бейдж озвучки + оцінка .average)
     function patchDoramyCardInstance(cardInstance, elem) {
         if (!elem || !elem.is_doramy_club || !cardInstance) return;
 
@@ -384,14 +486,15 @@
 
                 var img = dom.find('img');
                 if (img.length && elem.img) {
-                    img.attr('src', elem.img);
-                    img[0].onload = function () {
-                        dom.find('.card__img').addClass('imageloaded');
+                    img[0].onerror = function () {
+                        if (elem.raw_img && img.attr('src') !== elem.raw_img) {
+                            img.attr('src', elem.raw_img);
+                        }
                     };
+                    img.attr('src', elem.img);
                     dom.find('.card__img').addClass('imageloaded');
                 }
 
-                // Виводимо точний рейтинг .average (9.77) у штатний блок оцінки картки Lampa
                 if (elem.dc_rating) {
                     var voteBox = dom.find('.card__vote');
                     if (voteBox.length) {
@@ -401,18 +504,11 @@
                     }
                 }
 
-                // Виводимо прогрес озвучки/субтитрів ("Озв: 24/40") поверх постера
                 if (elem.dc_badge) {
                     var ageBox = dom.find('.card__age');
                     if (ageBox.length) {
                         ageBox.text(elem.dc_badge).css({ display: 'block', background: 'rgba(0,0,0,0.75)', color: '#fff' });
                     }
-                }
-
-                // Рік і країна під назвою
-                if (elem.release_year || elem.dc_country) {
-                    var subInfo = [elem.release_year, elem.dc_country].filter(Boolean).join(' • ');
-                    dom.find('.card__age-year').text(subInfo);
                 }
 
                 dom.off('hover:enter').on('hover:enter', function () {
@@ -423,52 +519,31 @@
     }
 
     // =========================================================================
-    // 5. ПОВНИЙ КАТАЛОГ DORAMY.CLUB ІЗ ПАГІНАЦІЄЮ (/page/2, /page/3 ... по 10 карток)
+    // 5. ПОВНИЙ КАТАЛОГ DORAMY.CLUB ІЗ ПАГІНАЦІЄЮ
     // =========================================================================
     function DoramyClubFullCategory(object) {
         var comp = new Lampa.InteractionCategory(object);
         var currentPage = 1;
-
-        // Автоматичне підвантаження 2 сторінок за раз (20 карток), щоб екран ТВ був заповнений
-        function loadTwoPages(startPage, onDone, onFail, silent) {
-            fetchDcPage(object.dc_path || '', startPage, function (html1) {
-                var items1 = parseDoramyHtml(html1);
-                if (items1.length === 0) {
-                    onFail();
-                    return;
-                }
-                var hasMore1 = items1[0].dc_has_next;
-                if (!hasMore1) {
-                    onDone(items1, false);
-                    return;
-                }
-                // Довантажуємо наступну сторінку (бо на 1 сторінці doramy.club лише 10 карток)
-                fetchDcPage(object.dc_path || '', startPage + 1, function (html2) {
-                    var items2 = parseDoramyHtml(html2);
-                    var combined = items1.concat(items2);
-                    var hasMore2 = items2.length > 0 ? items2[0].dc_has_next : false;
-                    onDone(combined, hasMore2);
-                }, function () {
-                    onDone(items1, true);
-                }, true);
-            }, function () {
-                onFail();
-            }, silent);
-        }
 
         comp.create = function () {
             var _this = this;
             this.activity.loader(true);
             currentPage = 1;
 
-            loadTwoPages(1, function (items, hasNext) {
-                currentPage = 2; // Ми вже завантажили сторінки 1 та 2 (20 карток)
+            fetchDcPage(object.dc_path || '', 1, function (html) {
+                var items = parseDoramyHtml(html);
                 _this.activity.loader(false);
-                _this.build({
-                    results: items,
-                    page: 1,
-                    total_pages: hasNext ? 100 : 1
-                });
+                if (items.length > 0) {
+                    var hasNext = items[0].dc_has_next;
+                    _this.build({
+                        results: items,
+                        page: 1,
+                        total_pages: hasNext ? 100 : 1
+                    });
+                } else {
+                    Lampa.Noty.show('Список порожній');
+                    _this.empty();
+                }
             }, function () {
                 _this.activity.loader(false);
                 _this.empty();
@@ -478,14 +553,19 @@
         };
 
         comp.nextPageReuest = function (obj, resolve, reject) {
-            var nextStart = currentPage + 1;
-            loadTwoPages(nextStart, function (items, hasNext) {
-                currentPage = nextStart + 1;
-                resolve({
-                    results: items,
-                    page: currentPage,
-                    total_pages: hasNext ? currentPage + 10 : currentPage
-                });
+            currentPage++;
+            fetchDcPage(object.dc_path || '', currentPage, function (html) {
+                var items = parseDoramyHtml(html);
+                if (items.length > 0) {
+                    var hasNext = items[0].dc_has_next;
+                    resolve({
+                        results: items,
+                        page: currentPage,
+                        total_pages: hasNext ? currentPage + 10 : currentPage
+                    });
+                } else {
+                    reject();
+                }
             }, function () {
                 reject();
             }, true);
@@ -501,10 +581,9 @@
     }
 
     // =========================================================================
-    // 6. ПЕРЕВІРЕНІ ПОЛИЦІ: 3 ТОПИ + ОНОВЛЕННЯ DORAMY.CLUB + РОЗШИРЕНІ TMDB
+    // 6. ПОЛИЦІ ХАБУ (4 ГОЛОВНІ ПОЛИЦІ DORAMY.CLUB + РОЗШИРЕНІ TMDB)
     // =========================================================================
     var DORAMY_CATEGORIES = [
-        // --- ПЕРЕВІРЕНІ РЕАЛЬНІ URL DORAMY.CLUB (ЗІ ЗВІТУ) ---
         {
             title: '🔥 Doramy.club: Топ місяця (з рейтингом сайту)',
             dc_path: 'top-months',
@@ -521,32 +600,10 @@
             is_dc: true
         },
         {
-            title: '🆕 Doramy.club: Свіжі серії та озвучка (Головна)',
+            title: '🆕 Doramy.club: Свіжі серії та озвучка',
             dc_path: '',
             is_dc: true
         },
-        {
-            title: '✨ Doramy.club: Новинки сезону',
-            dc_path: '1-novinki',
-            is_dc: true
-        },
-        {
-            title: '🇰🇷 Doramy.club: Південна Корея',
-            dc_path: 'strana/2-yuzhnaya-koreya',
-            is_dc: true
-        },
-        {
-            title: '🇨🇳 Doramy.club: Китай',
-            dc_path: 'strana/2-kitaj',
-            is_dc: true
-        },
-        {
-            title: '🇯🇵 Doramy.club: Японія',
-            dc_path: 'strana/1-yaponiya',
-            is_dc: true
-        },
-
-        // --- TMDB ПОЛИЦІ ---
         {
             title: '📈 Зараз в тренді (TMDB Азія)',
             url: 'discover/tv?with_origin_country=KR|CN|JP|TW|TH&without_genres=16,10764,10767&sort_by=popularity.desc&vote_count.gte=15'
@@ -616,23 +673,14 @@
             url: 'discover/tv?with_origin_country=JP&with_genres=16,18&without_genres=10759&sort_by=popularity.desc&vote_count.gte=40'
         },
         {
-            title: '🕵️ Психологія, містика та детективи',
-            url: 'discover/tv?with_origin_country=JP&with_genres=16,9648&sort_by=popularity.desc&vote_count.gte=40'
-        },
-        {
-            title: '🎞️ Повнометражні Аніме-фільми (Популярні)',
+            title: '🎞️ Повнометражні Аніме-фільми',
             url: 'discover/movie?with_origin_country=JP&with_genres=16&sort_by=popularity.desc&vote_count.gte=100',
-            is_movie: true
-        },
-        {
-            title: '🏆 Найкращі повнометражні Аніме',
-            url: 'discover/movie?with_origin_country=JP&with_genres=16&sort_by=vote_average.desc&vote_count.gte=400',
             is_movie: true
         }
     ];
 
     // =========================================================================
-    // 7. ТОЧНЕ МЕНЮ ФІЛЬТРА DORAMY.CLUB (УСІ ПЕРЕВІРЕНІ МАРШРУТИ ЗІ ЗВІТУ)
+    // 7. МЕНЮ ФІЛЬТРА DORAMY.CLUB + TMDB
     // =========================================================================
     function openCustomFilterDialog(defaultMode) {
         var isAnime = defaultMode === 'anime';
@@ -653,7 +701,6 @@
         ];
 
         function openDoramyClubMenu() {
-            // Усі шляхи точно відповідають звіту дослідження (без кінцевих слешів та з цифровими префіксами)
             var dcRoutes = [
                 { title: '🔥 Топ місяця (з рейтингом)', path: 'top-months' },
                 { title: '🏆 Топ року (з рейтингом)', path: 'top-year' },
@@ -796,7 +843,7 @@
     }
 
     // =========================================================================
-    // 8. УНІВЕРСАЛЬНИЙ КОМПОНЕНТ ХАБУ ПОЛИЦЬ
+    // 8. ХАБ ПОЛИЦЬ
     // =========================================================================
     function createHubComponent(categoriesList) {
         return function (object) {
@@ -823,42 +870,18 @@
 
                 categoriesList.forEach(function (cat, index) {
                     if (cat.is_dc) {
-                        // Підвантажуємо сторінки 1 і 2 (20 карток на полицю замість 10)
-                        fetchDcPage(cat.dc_path, 1, function (html1) {
-                            var parsed1 = parseDoramyHtml(html1);
-                            if (parsed1.length > 0 && parsed1[0].dc_has_next) {
-                                fetchDcPage(cat.dc_path, 2, function (html2) {
-                                    var parsed2 = parseDoramyHtml(html2);
-                                    results[index] = {
-                                        title: cat.title,
-                                        results: parsed1.concat(parsed2),
-                                        is_dc: true,
-                                        dc_path: cat.dc_path
-                                    };
-                                    completed++;
-                                    if (completed === categoriesList.length) finish();
-                                }, function () {
-                                    results[index] = {
-                                        title: cat.title,
-                                        results: parsed1,
-                                        is_dc: true,
-                                        dc_path: cat.dc_path
-                                    };
-                                    completed++;
-                                    if (completed === categoriesList.length) finish();
-                                }, true);
-                            } else {
-                                if (parsed1.length > 0) {
-                                    results[index] = {
-                                        title: cat.title,
-                                        results: parsed1,
-                                        is_dc: true,
-                                        dc_path: cat.dc_path
-                                    };
-                                }
-                                completed++;
-                                if (completed === categoriesList.length) finish();
+                        fetchDcPage(cat.dc_path, 1, function (html) {
+                            var parsed = parseDoramyHtml(html);
+                            if (parsed.length > 0) {
+                                results[index] = {
+                                    title: cat.title,
+                                    results: parsed,
+                                    is_dc: true,
+                                    dc_path: cat.dc_path
+                                };
                             }
+                            completed++;
+                            if (completed === categoriesList.length) finish();
                         }, function () {
                             completed++;
                             if (completed === categoriesList.length) finish();
@@ -919,11 +942,11 @@
     }
 
     // =========================================================================
-    // 9. РЕЄСТРАЦІЯ В МЕНЮ LAMPA
+    // 9. ЗАПУСК ПЛАГІНА
     // =========================================================================
     function startPlugin() {
-        if (window.asia_ultimate_v4_loaded) return;
-        window.asia_ultimate_v4_loaded = true;
+        if (window.asia_ultimate_v5_loaded) return;
+        window.asia_ultimate_v5_loaded = true;
 
         Lampa.Component.add('doramy_club_full', DoramyClubFullCategory);
         Lampa.Component.add('doramy_hub', createHubComponent(DORAMY_CATEGORIES));
